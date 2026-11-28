@@ -23,8 +23,11 @@ public partial class PlayerViewModel : ObservableObject
     private Task _fillTask = Task.CompletedTask;
     private int _loadVersion;
     private IReadOnlyList<SourceTab> _sourceTabs = [];
+    private List<LiveChannelItem> _allLiveChannels = [];
+    private bool _suspendChannelFilter;
 
     private const int MaxSourceTabTitleLength = 22;
+    private const string AllChannelGroupsLabel = "All categories";
 
     public PlayerViewModel(
         AddonRegistry registry,
@@ -93,6 +96,14 @@ public partial class PlayerViewModel : ObservableObject
     /// <summary>Episodes of <see cref="SelectedSeason"/>.</summary>
     public ObservableCollection<PlayerEpisode> Episodes { get; } = [];
 
+    /// <summary>Category/group options inside the in-player Channels flyout.</summary>
+    public ObservableCollection<string> ChannelGroups { get; } = [];
+
+    /// <summary>Filtered channels shown in the in-player Channels flyout.</summary>
+    public ObservableCollection<LiveChannelItem> VisibleChannels { get; } = [];
+
+    public IReadOnlyList<LiveChannelItem> AllLiveChannels => _allLiveChannels;
+
     public SubtitleLanguageChoice OffSubtitle { get; }
 
     [ObservableProperty]
@@ -146,6 +157,79 @@ public partial class PlayerViewModel : ObservableObject
     /// <summary>True once the series metadata exposed at least one season.</summary>
     [ObservableProperty]
     public partial bool CanBrowseEpisodes { get; set; }
+
+    /// <summary>True when playing from a Live TV channel list with more than one channel.</summary>
+    [ObservableProperty]
+    public partial bool CanBrowseChannels { get; set; }
+
+    /// <summary>Heading shown under "Channels" in the in-player channel picker.</summary>
+    [ObservableProperty]
+    public partial string ChannelListTitle { get; set; } = "";
+
+    [ObservableProperty]
+    public partial string? SelectedChannelGroup { get; set; }
+
+    [ObservableProperty]
+    public partial string ChannelFilterText { get; set; } = "";
+
+    [ObservableProperty]
+    public partial int CurrentLiveChannelIndex { get; set; } = -1;
+
+    public bool IsLiveMode =>
+        Request is { } request &&
+        (request.IsLiveChannel ||
+         (request.Episode == 0 &&
+          (request.Type.Equals("tv", StringComparison.OrdinalIgnoreCase) ||
+           request.Type.Equals("channel", StringComparison.OrdinalIgnoreCase))));
+
+    public bool IsVodMode => !IsLiveMode;
+
+    public bool IsDirectM3u => Request?.DirectStream is not null;
+
+    public bool ShowSourcesButton => !IsDirectM3u;
+
+    public bool HasChannelGroups => ChannelGroups.Count > 1;
+
+    public LiveChannelItem? CurrentLiveChannel =>
+        CurrentLiveChannelIndex >= 0 && CurrentLiveChannelIndex < _allLiveChannels.Count
+            ? _allLiveChannels[CurrentLiveChannelIndex]
+            : null;
+
+    public string ChannelPositionBadge =>
+        CanBrowseChannels && CurrentLiveChannelIndex >= 0
+            ? $"{CurrentLiveChannelIndex + 1} / {_allLiveChannels.Count}"
+            : "";
+
+    public bool HasChannelPositionBadge => !string.IsNullOrWhiteSpace(ChannelPositionBadge);
+
+    partial void OnSelectedChannelGroupChanged(string? value)
+    {
+        if (!_suspendChannelFilter)
+        {
+            RefreshVisibleChannels();
+        }
+    }
+
+    partial void OnChannelFilterTextChanged(string value)
+    {
+        if (!_suspendChannelFilter)
+        {
+            RefreshVisibleChannels();
+        }
+    }
+
+    partial void OnCurrentLiveChannelIndexChanged(int value)
+    {
+        OnPropertyChanged(nameof(CurrentLiveChannel));
+        OnPropertyChanged(nameof(ChannelPositionBadge));
+        OnPropertyChanged(nameof(HasChannelPositionBadge));
+    }
+
+    partial void OnCanBrowseChannelsChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ChannelPositionBadge));
+        OnPropertyChanged(nameof(HasChannelPositionBadge));
+    }
 
     public bool HasNextEpisode => NextEpisode is not null;
 
@@ -400,6 +484,186 @@ public partial class PlayerViewModel : ObservableObject
     /// <summary>Waits until every addon has answered for the current request.</summary>
     public Task WaitForSourcesAsync(CancellationToken cancellationToken = default) =>
         _fillTask.WaitAsync(cancellationToken);
+
+    /// <summary>
+    /// Seeds the player with a single direct M3U stream URL, skipping addon
+    /// stream discovery completely.
+    /// </summary>
+    public PlaybackSource SetDirectSource(PlaybackRequest request, DirectStreamInfo direct)
+    {
+        _loadVersion++;
+        _loadCts?.Cancel();
+        _loadCts?.Dispose();
+        _loadCts = null;
+        _fillTask = Task.CompletedTask;
+
+        Request = request;
+        _results.Clear();
+        Sources.Clear();
+        ClearSourceTabs();
+        HasError = false;
+        ErrorMessage = "";
+        StatusText = "";
+        IsLoading = false;
+
+        var isHls = false;
+        var format = "Live";
+        if (Uri.TryCreate(direct.Url, UriKind.Absolute, out var uri))
+        {
+            var ext = Path.GetExtension(uri.AbsolutePath).TrimStart('.').ToUpperInvariant();
+            isHls = ext is "M3U8" or "M3U";
+            format = ext switch
+            {
+                "M3U8" or "M3U" => "HLS",
+                "MPD" => "DASH",
+                "TS" => "MPEG-TS",
+                _ => "Live",
+            };
+        }
+
+        var source = new PlaybackSource
+        {
+            Url = direct.Url,
+            AddonName = string.IsNullOrWhiteSpace(direct.SourceName) ? "M3U" : direct.SourceName,
+            QualityLabel = "Live",
+            ProviderLine = request.Title,
+            FormatLabel = format,
+            IsHls = isHls,
+            Headers = direct.Headers,
+            IsCurrent = true,
+        };
+
+        Sources.Add(source);
+        SelectedSource = source;
+        RaiseSourceInfo();
+        return source;
+    }
+
+    // --------------------------------------------------------- live channels
+
+    /// <summary>Populates the in-player channel list for Up/Down zapping and the Channels flyout.</summary>
+    public void SetLiveChannels(
+        IReadOnlyList<LiveChannelItem>? channels,
+        int currentIndex,
+        string? title)
+    {
+        _allLiveChannels = channels is { Count: > 0 }
+            ? channels.Select((item, idx) => item.WithPresentation(idx + 1, item.ShowSourceInSubtitle)).ToList()
+            : [];
+
+        CanBrowseChannels = _allLiveChannels.Count > 1;
+        ChannelListTitle = string.IsNullOrWhiteSpace(title)
+            ? (_allLiveChannels.Count > 0 ? $"{_allLiveChannels.Count} channels" : "")
+            : $"{title} · {_allLiveChannels.Count} channels";
+
+        _suspendChannelFilter = true;
+        try
+        {
+            ChannelFilterText = "";
+            ChannelGroups.Clear();
+
+            var groups = _allLiveChannels
+                .Select(c => c.Group.Trim())
+                .Where(g => g.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(g => g, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+
+            if (groups.Count > 1)
+            {
+                ChannelGroups.Add(AllChannelGroupsLabel);
+                foreach (var group in groups)
+                {
+                    ChannelGroups.Add(group);
+                }
+
+                SelectedChannelGroup = AllChannelGroupsLabel;
+            }
+            else
+            {
+                SelectedChannelGroup = null;
+            }
+        }
+        finally
+        {
+            _suspendChannelFilter = false;
+        }
+
+        OnPropertyChanged(nameof(HasChannelGroups));
+        MarkCurrentChannel(currentIndex);
+        RefreshVisibleChannels();
+    }
+
+    public void MarkCurrentChannel(int index)
+    {
+        CurrentLiveChannelIndex = index >= 0 && index < _allLiveChannels.Count ? index : -1;
+        for (var i = 0; i < _allLiveChannels.Count; i++)
+        {
+            _allLiveChannels[i].IsCurrent = i == CurrentLiveChannelIndex;
+        }
+    }
+
+    public void ClearLiveChannels()
+    {
+        _allLiveChannels = [];
+        _suspendChannelFilter = true;
+        try
+        {
+            ChannelGroups.Clear();
+            VisibleChannels.Clear();
+            SelectedChannelGroup = null;
+            ChannelFilterText = "";
+        }
+        finally
+        {
+            _suspendChannelFilter = false;
+        }
+
+        ChannelListTitle = "";
+        CanBrowseChannels = false;
+        CurrentLiveChannelIndex = -1;
+        OnPropertyChanged(nameof(HasChannelGroups));
+    }
+
+    public int IndexOfLiveChannel(LiveChannelItem channel)
+    {
+        var idx = _allLiveChannels.IndexOf(channel);
+        if (idx >= 0)
+        {
+            return idx;
+        }
+
+        return _allLiveChannels.FindIndex(item =>
+            item.Id.Equals(channel.Id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void RefreshVisibleChannels()
+    {
+        var query = ChannelFilterText.Trim();
+        var group = SelectedChannelGroup;
+        var filterGroup = !string.IsNullOrWhiteSpace(group) &&
+                          !group.Equals(AllChannelGroupsLabel, StringComparison.OrdinalIgnoreCase);
+
+        VisibleChannels.Clear();
+        foreach (var channel in _allLiveChannels)
+        {
+            if (filterGroup && !channel.Group.Equals(group, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (query.Length > 0 &&
+                !channel.Name.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !channel.Group.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !channel.SourceName.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !channel.ChannelNumberText.Equals(query, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            VisibleChannels.Add(channel);
+        }
+    }
 
     // -------------------------------------------------------------- episodes
 
@@ -933,6 +1197,10 @@ public partial class PlayerViewModel : ObservableObject
         OnPropertyChanged(nameof(LogoImage));
         OnPropertyChanged(nameof(HasLogo));
         OnPropertyChanged(nameof(NoLogo));
+        OnPropertyChanged(nameof(IsLiveMode));
+        OnPropertyChanged(nameof(IsVodMode));
+        OnPropertyChanged(nameof(IsDirectM3u));
+        OnPropertyChanged(nameof(ShowSourcesButton));
         _displayMeta = null;
         RaiseInfoChanged();
     }

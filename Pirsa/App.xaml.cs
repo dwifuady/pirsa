@@ -56,6 +56,9 @@ public partial class App : Application
     /// <summary>Per-title subtitle language, persisted in subtitle-choices.json.</summary>
     public static SubtitleChoiceStore SubtitleChoices { get; } = new();
 
+    /// <summary>Live TV M3U playlists and custom live catalog selections, persisted in live-tv.json.</summary>
+    public static LiveTvStore LiveTv { get; } = new();
+
     /// <summary>
     /// The native window handle (HWND). Use for file pickers,
     /// <c>DataTransferManager</c>, and any WinRT interop that requires
@@ -104,6 +107,7 @@ public partial class App : Application
         _ = SearchHistory.EnsureLoadedAsync();
         _ = SubtitleOffsets.EnsureLoadedAsync();
         _ = SubtitleChoices.EnsureLoadedAsync();
+        _ = LiveTv.EnsureLoadedAsync();
         _ = Sync.StartAsync();
         _ = WarmUpPlaybackAsync();
     }

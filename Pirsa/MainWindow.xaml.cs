@@ -118,6 +118,7 @@ public sealed partial class MainWindow : Window
         var pageType = App.Settings.StartPage switch
         {
             "Discover" => typeof(DiscoverPage),
+            "Live TV" => typeof(LiveTvPage),
             "Watchlist" => typeof(LibraryPage),
             _ => null,
         };
@@ -204,6 +205,10 @@ public sealed partial class MainWindow : Window
         {
             NavView.SelectedItem = DiscoverNavItem;
         }
+        else if (pageType == typeof(LiveTvPage))
+        {
+            NavView.SelectedItem = LiveTvNavItem;
+        }
         else if (pageType == typeof(LibraryPage))
         {
             NavView.SelectedItem = WatchlistNavItem;
@@ -213,6 +218,7 @@ public sealed partial class MainWindow : Window
         // navigation. Settings has its own arrow inside the category pane.
         var isTopLevel = pageType == typeof(HomePage)
             || pageType == typeof(DiscoverPage)
+            || pageType == typeof(LiveTvPage)
             || pageType == typeof(LibraryPage)
             || pageType == typeof(SettingsPage);
         AppTitleBar.IsBackButtonVisible = !isTopLevel && RootFrame.CanGoBack;
@@ -370,6 +376,13 @@ public sealed partial class MainWindow : Window
         if (ReferenceEquals(args.InvokedItemContainer, DiscoverNavItem))
         {
             NavigateSection(typeof(DiscoverPage));
+            NavView.IsPaneOpen = false;
+            return;
+        }
+
+        if (ReferenceEquals(args.InvokedItemContainer, LiveTvNavItem))
+        {
+            NavigateSection(typeof(LiveTvPage));
             NavView.IsPaneOpen = false;
             return;
         }

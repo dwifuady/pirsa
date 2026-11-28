@@ -84,6 +84,7 @@
                                     SelectedIndex="{x:Bind ViewModel.StartPageIndex, Mode=TwoWay}">
                                     <ComboBoxItem Content="Home" />
                                     <ComboBoxItem Content="Discover" />
+                                    <ComboBoxItem Content="Live TV" />
                                     <ComboBoxItem Content="Watchlist" />
                                 </ComboBox>
                             </Grid>

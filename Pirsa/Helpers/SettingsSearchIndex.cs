@@ -23,7 +23,7 @@ public static class SettingsSearchIndex
         new("general", "Theme", "General · Appearance", "ThemeRow",
             "appearance dark light system color"),
         new("general", "Open Pirsa on", "General · Startup", "StartPageRow",
-            "start page startup home discover watchlist"),
+            "start page startup home discover live tv watchlist"),
         new("general", "Check for updates automatically", "General · Updates", "UpdateRow",
             "update github release version auto check"),
         new("general", "Version", "General · Updates", "VersionRow",
