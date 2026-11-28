@@ -93,6 +93,14 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
                 <NavigationViewItem
+                    x:Name="LiveTvNavItem"
+                    Content="Live TV"
+                    Tag="livetv">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE7F4;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem
                     x:Name="WatchlistNavItem"
                     Content="Watchlist"
                     Tag="watchlist">

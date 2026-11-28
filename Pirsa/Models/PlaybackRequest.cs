@@ -22,6 +22,68 @@ public sealed record PlaybackRequest(
     /// </summary>
     public bool AutoPlay { get; init; }
 
+    /// <summary>
+    /// True when opened from the Live TV page (whether M3U, native tv/channel
+    /// catalog, or a custom addon catalog manually included in Live TV).
+    /// </summary>
+    public bool IsLiveChannel { get; init; }
+
+    /// <summary>
+    /// Set for M3U channels so the player plays the stream URL directly without
+    /// querying Stremio stream addons.
+    /// </summary>
+    public DirectStreamInfo? DirectStream { get; init; }
+
+    /// <summary>
+    /// Active channel list for Up/Down channel switching and the in-player
+    /// Channels flyout.
+    /// </summary>
+    public IReadOnlyList<LiveChannelItem>? LiveChannels { get; init; }
+
+    /// <summary>0-based index of the playing channel inside <see cref="LiveChannels"/>.</summary>
+    public int LiveChannelIndex { get; init; } = -1;
+
+    /// <summary>Heading shown in the in-player Channels selector (e.g. playlist or catalog name).</summary>
+    public string? LiveListTitle { get; init; }
+
+    public static PlaybackRequest ForLiveChannel(
+        LiveChannelItem channel,
+        IReadOnlyList<LiveChannelItem>? channelList = null,
+        int index = -1,
+        string? listTitle = null)
+    {
+        var meta = channel.Meta ?? new MetaItem
+        {
+            Id = channel.Id,
+            Type = "tv",
+            Name = channel.Name,
+            Poster = channel.LogoUrl,
+            Logo = channel.LogoUrl,
+            Description = channel.Description,
+            Genres = string.IsNullOrWhiteSpace(channel.Group) ? null : [channel.Group],
+        };
+
+        var type = string.IsNullOrWhiteSpace(meta.Type) ? "tv" : meta.Type;
+        var videoId = string.IsNullOrWhiteSpace(meta.Id) ? channel.Id : meta.Id;
+
+        return new PlaybackRequest(
+            type,
+            videoId,
+            channel.Name,
+            channel.PlayerSubtitle,
+            meta)
+        {
+            AutoPlay = true,
+            IsLiveChannel = true,
+            DirectStream = channel.IsM3u && !string.IsNullOrWhiteSpace(channel.StreamUrl)
+                ? new DirectStreamInfo(channel.StreamUrl, channel.Headers, channel.SourceName)
+                : null,
+            LiveChannels = channelList,
+            LiveChannelIndex = index,
+            LiveListTitle = string.IsNullOrWhiteSpace(listTitle) ? channel.SourceName : listTitle,
+        };
+    }
+
     public static PlaybackRequest ForMeta(MetaItem meta, MetaVideo? episode = null)
     {
         if (!string.IsNullOrWhiteSpace(meta.Type) &&

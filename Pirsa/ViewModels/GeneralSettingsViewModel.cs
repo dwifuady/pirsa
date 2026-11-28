@@ -53,7 +53,8 @@ public partial class GeneralSettingsViewModel : ObservableObject
         StartPageIndex = _settings.StartPage switch
         {
             "Discover" => 1,
-            "Watchlist" => 2,
+            "Live TV" => 2,
+            "Watchlist" => 3,
             _ => 0,
         };
         CheckForUpdates = _settings.CheckForUpdates;
@@ -110,7 +111,8 @@ public partial class GeneralSettingsViewModel : ObservableObject
         _settings.StartPage = value switch
         {
             1 => "Discover",
-            2 => "Watchlist",
+            2 => "Live TV",
+            3 => "Watchlist",
             _ => "Home",
         };
         _ = _settings.SaveAsync();

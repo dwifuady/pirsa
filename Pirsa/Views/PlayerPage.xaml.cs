@@ -135,6 +135,14 @@ public sealed partial class PlayerPage : Page
     private bool _syncingSourceTabs;
     private bool _subtitlesFlyoutOpen;
     private bool _episodesFlyoutOpen;
+    private bool _channelsFlyoutOpen;
+    private readonly HashSet<string> _liveTriedUrls = new(StringComparer.OrdinalIgnoreCase);
+    private DispatcherTimer? _liveSourceWatchdog;
+    private DispatcherTimer? _channelHudTimer;
+    private int _liveChannelSwitchVersion;
+    private bool _liveEverPlayed;
+    private static readonly TimeSpan LiveSourceTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan ChannelHudLifetime = TimeSpan.FromSeconds(2.2);
     private bool _subtitleApplied;
     private bool _suppressSubtitleSelection;
     private bool _draggingSeek;
@@ -294,6 +302,26 @@ public sealed partial class PlayerPage : Page
             {
                 _ = HandleCachedSourceFailureAsync();
             }
+        };
+
+        // Live TV addon sources that stall before producing frames move on to
+        // the next available source automatically.
+        _liveSourceWatchdog = new DispatcherTimer { Interval = LiveSourceTimeout };
+        _liveSourceWatchdog.Tick += (_, _) =>
+        {
+            _liveSourceWatchdog?.Stop();
+            if (!_playing && IsLiveAddon(ViewModel.Request))
+            {
+                PlayerLog.Write($"live source timed out after {LiveSourceTimeout.TotalSeconds:0}s, trying next");
+                _ = TryNextLiveSourceAsync();
+            }
+        };
+
+        _channelHudTimer = new DispatcherTimer { Interval = ChannelHudLifetime };
+        _channelHudTimer.Tick += (_, _) =>
+        {
+            _channelHudTimer?.Stop();
+            ChannelHudPanel.Visibility = Visibility.Collapsed;
         };
 
         // The engine's buffering percentage is useless as a UI signal: libVLC
@@ -466,8 +494,26 @@ public sealed partial class PlayerPage : Page
         StopAutoAdvanceCountdown();
         ResetInfoCard();
         _upNextDismissed = false;
+        _liveTriedUrls.Clear();
+        _liveEverPlayed = false;
+        _liveSourceWatchdog?.Stop();
+        _channelHudTimer?.Stop();
+        ChannelHudPanel.Visibility = Visibility.Collapsed;
         ViewModel.NextEpisode = null;
         ViewModel.ClearSeries();
+
+        if (request.LiveChannels is { Count: > 0 })
+        {
+            ViewModel.SetLiveChannels(
+                request.LiveChannels,
+                request.LiveChannelIndex,
+                request.LiveListTitle);
+        }
+        else
+        {
+            ViewModel.ClearLiveChannels();
+        }
+
         _ = LoadSourcesAsync(request);
         _ = LoadSubtitlesAsync(request);
         _ = LoadNextEpisodeAsync(request);
@@ -536,6 +582,14 @@ public sealed partial class PlayerPage : Page
             return;
         }
 
+        // Live TV addon channels automatically try the next source instead of
+        // stopping on the first dead stream.
+        if (!e.IsFatal && IsLiveAddon(ViewModel.Request))
+        {
+            _ = TryNextLiveSourceAsync();
+            return;
+        }
+
         ShowPlaybackError(e.Message, e.IsFatal ? false : ViewModel.HasSources);
     }
 
@@ -544,6 +598,12 @@ public sealed partial class PlayerPage : Page
         _subtitleCts?.Cancel();
         _subtitleCts?.Dispose();
         _subtitleCts = new CancellationTokenSource();
+
+        if (IsLive(request))
+        {
+            ViewModel.SubtitleStatus = "";
+            return;
+        }
 
         try
         {
@@ -652,9 +712,11 @@ public sealed partial class PlayerPage : Page
         _sourceCts?.Dispose();
         _sourceCts = new CancellationTokenSource();
 
-        // Continue watching (request.AutoPlay) and episode chaining are already
-        // play intents, so they skip the picker even when autoplay is off.
-        _forceAutoplay = autoStart || request.AutoPlay;
+        // Continue watching (request.AutoPlay), episode chaining, and Live TV
+        // addon channels are always play intents, so they skip the source picker
+        // even when the VOD autoplay preference is off.
+        var isLive = IsLive(request);
+        _forceAutoplay = autoStart || request.AutoPlay || isLive;
 
         if (ViewModel.Request != request)
         {
@@ -663,27 +725,51 @@ public sealed partial class PlayerPage : Page
 
         await App.Settings.EnsureLoadedAsync();
         _engine.SetSubtitleStyle(CurrentSubtitleStyle());
-        await RestoreProgressAsync(request);
-        await RestoreSubtitleDelayAsync(request);
 
-        // Fast path: start the last source that actually played, while the
-        // normal source search runs in parallel. A dead URL therefore costs
-        // at most the watchdog window, never the full discovery wait.
-        var savedSource = await FindRememberedSourceAsync(request);
-        if (savedSource is not null && (App.Settings.Autoplay || _forceAutoplay))
+        // M3U channels carry their direct stream URL and play immediately.
+        if (request.DirectStream is { } direct)
         {
-            _sourceDiscovery = ViewModel.LoadAsync(request, _sourceCts.Token);
-            _ = CompleteSourceDiscoveryAsync(_sourceDiscovery);
-
-            _cachedAttempt = savedSource;
-            _pendingSource = savedSource;
-            ViewModel.StatusText = "Starting your last source…";
+            _liveTriedUrls.Clear();
+            _liveEverPlayed = false;
+            _liveSourceWatchdog?.Stop();
+            var directSource = ViewModel.SetDirectSource(request, direct);
+            SourcesButton.IsEnabled = false;
+            _pendingSource = directSource;
             TryStartPlayback();
             return;
         }
 
-        var loaded = await ViewModel.LoadAsync(request, _sourceCts.Token);
-        if (_disposed)
+        if (!isLive)
+        {
+            await RestoreProgressAsync(request);
+            await RestoreSubtitleDelayAsync(request);
+
+            // Fast path: start the last source that actually played, while the
+            // normal source search runs in parallel. A dead URL therefore costs
+            // at most the watchdog window, never the full discovery wait.
+            var savedSource = await FindRememberedSourceAsync(request);
+            if (savedSource is not null && (App.Settings.Autoplay || _forceAutoplay))
+            {
+                _sourceDiscovery = ViewModel.LoadAsync(request, _sourceCts.Token);
+                _ = CompleteSourceDiscoveryAsync(_sourceDiscovery);
+
+                _cachedAttempt = savedSource;
+                _pendingSource = savedSource;
+                ViewModel.StatusText = "Starting your last source…";
+                TryStartPlayback();
+                return;
+            }
+        }
+        else
+        {
+            _liveTriedUrls.Clear();
+            _liveEverPlayed = false;
+            _liveSourceWatchdog?.Stop();
+        }
+
+        _sourceDiscovery = ViewModel.LoadAsync(request, _sourceCts.Token);
+        var loaded = await _sourceDiscovery;
+        if (_disposed || _sourceCts.IsCancellationRequested)
         {
             return;
         }
@@ -699,7 +785,9 @@ public sealed partial class PlayerPage : Page
         SourcesButton.IsEnabled = true;
         ShowChrome();
 
-        var autoplay = SelectAutoplaySource(force: _forceAutoplay);
+        var autoplay = isLive
+            ? SelectLiveAutoplaySource()
+            : SelectAutoplaySource(force: _forceAutoplay);
         if (autoplay is not null)
         {
             _pendingSource = autoplay;
@@ -1563,6 +1651,7 @@ public sealed partial class PlayerPage : Page
             _positionMs = resume;
             _lengthMs = 0;
             _switching = true;
+            _currentSource = null;
             _engine.Stop();
 
             var previousCache = _streamCache;
@@ -1613,6 +1702,13 @@ public sealed partial class PlayerPage : Page
                 _cachedWatchdog?.Start();
             }
 
+            if (IsLiveAddon(ViewModel.Request))
+            {
+                _liveTriedUrls.Add(source.Url);
+                _liveSourceWatchdog?.Stop();
+                _liveSourceWatchdog?.Start();
+            }
+
             foreach (var candidate in ViewModel.Sources)
             {
                 candidate.IsCurrent = ReferenceEquals(candidate, source) ||
@@ -1640,16 +1736,27 @@ public sealed partial class PlayerPage : Page
                 return;
             }
 
+            if (IsLiveAddon(ViewModel.Request))
+            {
+                _ = TryNextLiveSourceAsync();
+                return;
+            }
+
             ShowPlaybackError($"Couldn't start this source. {exception.Message}", ViewModel.HasSources);
         }
     }
 
-    /// <summary>Live TV channel: "tv"/"channel" type with no episode attached.</summary>
+    /// <summary>Live TV channel: explicit live flag or "tv"/"channel" type with no episode attached.</summary>
     private static bool IsLive(PlaybackRequest? request) =>
         request is not null &&
-        request.Episode == 0 &&
-        (request.Type.Equals("tv", StringComparison.OrdinalIgnoreCase) ||
-         request.Type.Equals("channel", StringComparison.OrdinalIgnoreCase));
+        (request.IsLiveChannel ||
+         (request.Episode == 0 &&
+          (request.Type.Equals("tv", StringComparison.OrdinalIgnoreCase) ||
+           request.Type.Equals("channel", StringComparison.OrdinalIgnoreCase))));
+
+    /// <summary>Live TV channel backed by Stremio stream addons (autoplays and auto-tries next source).</summary>
+    private static bool IsLiveAddon(PlaybackRequest? request) =>
+        IsLive(request) && request?.DirectStream is null;
 
     // ------------------------------------------------------------ audio tracks
 
@@ -1910,6 +2017,8 @@ public sealed partial class PlayerPage : Page
         UpdateSkipSegmentUi();
         _cachedAttempt = null;
         _cachedWatchdog?.Stop();
+        _liveEverPlayed = true;
+        _liveSourceWatchdog?.Stop();
 
         // Attach the working source to the history entry as early as possible.
         PersistProgress(_positionMs, _lengthMs);
@@ -1969,6 +2078,12 @@ public sealed partial class PlayerPage : Page
             return;
         }
 
+        if (IsLiveAddon(ViewModel.Request) && !_liveEverPlayed && _currentSource is not null)
+        {
+            _ = TryNextLiveSourceAsync();
+            return;
+        }
+
         PersistProgress(_positionMs, _lengthMs);
         ClearPlayingIntent();
 
@@ -1999,8 +2114,29 @@ public sealed partial class PlayerPage : Page
             return;
         }
 
+        if (IsLiveAddon(ViewModel.Request) && !_liveEverPlayed && _currentSource is not null)
+        {
+            _ = TryNextLiveSourceAsync();
+            return;
+        }
+
         if (_switching)
         {
+            return;
+        }
+
+        if (IsLive(ViewModel.Request))
+        {
+            _liveSourceWatchdog?.Stop();
+            ClearPlayingIntent();
+            _playing = false;
+            _ended = true;
+            SyncWakeLock();
+            _stallTimer.Stop();
+            HideBuffer();
+            UpdatePlayPauseUi();
+            ShowChrome();
+            _chromeTimer.Stop();
             return;
         }
 
@@ -2414,7 +2550,7 @@ public sealed partial class PlayerPage : Page
     /// </summary>
     private async void PersistProgress(long positionMs, long durationMs, bool completed = false)
     {
-        if (ViewModel.Request is not { } request)
+        if (ViewModel.Request is not { } request || IsLive(request))
         {
             return;
         }
@@ -2462,7 +2598,7 @@ public sealed partial class PlayerPage : Page
     /// </summary>
     private void ReportScrobble(PlaybackSignal signal)
     {
-        if (_disposed || ViewModel.Request is not { } request)
+        if (_disposed || ViewModel.Request is not { } request || IsLive(request))
         {
             return;
         }
@@ -3333,7 +3469,7 @@ public sealed partial class PlayerPage : Page
             return;
         }
 
-        if (_sourcesFlyoutOpen || _subtitlesFlyoutOpen || _episodesFlyoutOpen)
+        if (_sourcesFlyoutOpen || _subtitlesFlyoutOpen || _episodesFlyoutOpen || _channelsFlyoutOpen)
         {
             return;
         }
@@ -3354,8 +3490,26 @@ public sealed partial class PlayerPage : Page
                 e.Handled = true;
                 break;
 
+            case VirtualKey.Up:
+                if (ViewModel.CanBrowseChannels)
+                {
+                    StepLiveChannel(-1);
+                    e.Handled = true;
+                }
+
+                break;
+
+            case VirtualKey.Down:
+                if (ViewModel.CanBrowseChannels)
+                {
+                    StepLiveChannel(1);
+                    e.Handled = true;
+                }
+
+                break;
+
             case VirtualKey.Left:
-                if (volumeFocused)
+                if (volumeFocused || IsLive(ViewModel.Request))
                 {
                     return;
                 }
@@ -3365,7 +3519,7 @@ public sealed partial class PlayerPage : Page
                 break;
 
             case VirtualKey.Right:
-                if (volumeFocused)
+                if (volumeFocused || IsLive(ViewModel.Request))
                 {
                     return;
                 }
@@ -3617,12 +3771,315 @@ public sealed partial class PlayerPage : Page
         if (!ViewModel.CanBrowseEpisodes ||
             _sourcesFlyoutOpen ||
             _subtitlesFlyoutOpen ||
+            _channelsFlyoutOpen ||
             EpisodesFlyout.IsOpen)
         {
             return;
         }
 
         OpenEpisodes();
+        args.Handled = true;
+    }
+
+    // ------------------------------------------------------------- live channels
+
+    private PlaybackSource? SelectLiveAutoplaySource()
+    {
+        var untried = ViewModel.Sources
+            .Where(source => !_liveTriedUrls.Contains(source.Url))
+            .ToList();
+
+        if (untried.Count == 0)
+        {
+            return null;
+        }
+
+        var preferred = App.Settings.PreferredQuality;
+        if (!string.IsNullOrWhiteSpace(preferred))
+        {
+            var match = untried.FirstOrDefault(source =>
+                source.QualityLabel.Equals(preferred, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                return match;
+            }
+        }
+
+        return untried[0];
+    }
+
+    /// <summary>
+    /// Automatically tries the next untried source for a Live TV addon channel
+    /// when the current source fails or times out, waiting briefly if slower
+    /// addons are still returning sources.
+    /// </summary>
+    private async Task TryNextLiveSourceAsync()
+    {
+        if (_disposed || !IsLiveAddon(ViewModel.Request))
+        {
+            return;
+        }
+
+        var version = _liveChannelSwitchVersion;
+        _liveSourceWatchdog?.Stop();
+
+        if (_currentSource is not null)
+        {
+            _liveTriedUrls.Add(_currentSource.Url);
+        }
+
+        _switching = true;
+        _engine.Stop();
+        _currentSource = null;
+        ClearPlayingIntent();
+        _playing = false;
+        SyncWakeLock();
+
+        var next = SelectLiveAutoplaySource();
+
+        if (next is null && ViewModel.IsDiscovering && _sourceCts is { IsCancellationRequested: false } cts)
+        {
+            ShowLoadingOverlay("Trying another source…");
+            try
+            {
+                await ViewModel.WaitForSourcesAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+            }
+
+            if (_disposed || version != _liveChannelSwitchVersion)
+            {
+                return;
+            }
+
+            next = SelectLiveAutoplaySource();
+        }
+
+        if (_disposed || version != _liveChannelSwitchVersion)
+        {
+            return;
+        }
+
+        if (next is not null)
+        {
+            var attemptNumber = _liveTriedUrls.Count + 1;
+            var total = Math.Max(attemptNumber, ViewModel.Sources.Count);
+            ShowLoadingOverlay($"Trying source {attemptNumber} of {total}…");
+            PlaySource(next);
+            return;
+        }
+
+        ShowPlaybackError(
+            "Couldn't play this channel from any available source.",
+            canSwitch: ViewModel.Sources.Count > 1);
+    }
+
+    private void StepLiveChannel(int delta)
+    {
+        var count = ViewModel.AllLiveChannels.Count;
+        if (count <= 1)
+        {
+            return;
+        }
+
+        var current = ViewModel.CurrentLiveChannelIndex;
+        var next = current < 0
+            ? 0
+            : ((current + delta) % count + count) % count;
+
+        _ = SwitchLiveChannelAsync(next);
+    }
+
+    private async Task SwitchLiveChannelAsync(int targetIndex)
+    {
+        if (_disposed ||
+            targetIndex < 0 ||
+            targetIndex >= ViewModel.AllLiveChannels.Count)
+        {
+            return;
+        }
+
+        if (targetIndex == ViewModel.CurrentLiveChannelIndex && !_errorVisible)
+        {
+            return;
+        }
+
+        var version = ++_liveChannelSwitchVersion;
+        var channel = ViewModel.AllLiveChannels[targetIndex];
+        var request = PlaybackRequest.ForLiveChannel(
+            channel,
+            ViewModel.AllLiveChannels,
+            targetIndex,
+            ViewModel.ChannelListTitle);
+
+        _sourceCts?.Cancel();
+        _liveSourceWatchdog?.Stop();
+        _liveTriedUrls.Clear();
+        _liveEverPlayed = false;
+
+        PrepareChannelSwitch();
+
+        ViewModel.Request = request;
+        ViewModel.MarkCurrentChannel(targetIndex);
+        ShowChannelHud(channel);
+
+        await LoadSourcesAsync(request, autoStart: true);
+        if (_disposed || version != _liveChannelSwitchVersion)
+        {
+            return;
+        }
+    }
+
+    private void PrepareChannelSwitch()
+    {
+        _cachedAttempt = null;
+        _cachedWatchdog?.Stop();
+        _sourceDiscovery = null;
+        _switching = true;
+        _engine.Stop();
+        _currentSource = null;
+
+        var staleCache = _streamCache;
+        _streamCache = null;
+        if (staleCache is not null)
+        {
+            _ = staleCache.DisposeAsync().AsTask();
+        }
+
+        ClearPlayingIntent();
+        _playing = false;
+        SyncWakeLock();
+        _ended = false;
+        _errorVisible = false;
+        _positionMs = 0;
+        _lengthMs = 0;
+        _resumeMs = 0;
+        _resumeFromHistoryMs = 0;
+
+        _selectedEmbeddedTrackId = -1;
+        _selectedEmbeddedName = null;
+        _selectedEmbeddedCode = null;
+        ViewModel.SetEmbeddedSubtitles([]);
+
+        if (ChannelsFlyout.IsOpen)
+        {
+            ChannelsFlyout.Hide();
+        }
+
+        if (_sourcesFlyoutOpen)
+        {
+            CloseSources();
+        }
+
+        if (SubtitlesFlyout.IsOpen)
+        {
+            SubtitlesFlyout.Hide();
+        }
+
+        EndedText.Visibility = Visibility.Collapsed;
+        ErrorPanel.Visibility = Visibility.Collapsed;
+        HideBuffer();
+        ShowLoadingOverlay("Tuning channel…");
+        UpdatePlayPauseUi();
+        ShowChrome();
+    }
+
+    private void ShowChannelHud(LiveChannelItem channel)
+    {
+        ChannelHudNumber.Text = channel.HasChannelNumber
+            ? channel.ChannelNumberText
+            : "LIVE";
+        ChannelHudTitle.Text = channel.Name;
+        var subtitle = channel.PlayerSubtitle;
+        ChannelHudSubtitle.Text = subtitle;
+        ChannelHudSubtitle.Visibility = string.IsNullOrWhiteSpace(subtitle)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+
+        ChannelHudPanel.Visibility = Visibility.Visible;
+        _channelHudTimer?.Stop();
+        _channelHudTimer?.Start();
+    }
+
+    private void PrevChannel_Click(object sender, RoutedEventArgs e) => StepLiveChannel(-1);
+
+    private void NextChannel_Click(object sender, RoutedEventArgs e) => StepLiveChannel(1);
+
+    private void OpenChannels_Click(object sender, RoutedEventArgs e) =>
+        OpenChannels(sender as FrameworkElement);
+
+    private void CloseChannels_Click(object sender, RoutedEventArgs e) => ChannelsFlyout.Hide();
+
+    private void OpenChannels(FrameworkElement? anchor = null)
+    {
+        if (!ViewModel.CanBrowseChannels || ChannelsFlyout.IsOpen)
+        {
+            return;
+        }
+
+        _chromeTimer.Stop();
+        ChannelsFlyout.ShowAt(anchor ?? ChannelsButton);
+    }
+
+    private void ChannelsFlyout_Opened(object? sender, object e)
+    {
+        _channelsFlyoutOpen = true;
+        _chromeTimer.Stop();
+        ShowChrome();
+
+        if (ViewModel.CurrentLiveChannel is { } current &&
+            ViewModel.VisibleChannels.Contains(current))
+        {
+            ChannelList.ScrollIntoView(current, ScrollIntoViewAlignment.Leading);
+        }
+
+        ChannelList.Focus(FocusState.Programmatic);
+    }
+
+    private void ChannelsFlyout_Closed(object? sender, object e)
+    {
+        _channelsFlyoutOpen = false;
+        ShowChrome();
+        if (_playing)
+        {
+            StartChromeTimer();
+        }
+    }
+
+    private void ChannelList_ItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is not LiveChannelItem channel)
+        {
+            return;
+        }
+
+        ChannelsFlyout.Hide();
+        var index = ViewModel.IndexOfLiveChannel(channel);
+        if (index >= 0)
+        {
+            _ = SwitchLiveChannelAsync(index);
+        }
+    }
+
+    private void ChannelsAccelerator_Invoked(
+        KeyboardAccelerator sender,
+        KeyboardAcceleratorInvokedEventArgs args)
+    {
+        if (!ViewModel.CanBrowseChannels ||
+            _sourcesFlyoutOpen ||
+            _subtitlesFlyoutOpen ||
+            _episodesFlyoutOpen ||
+            ChannelsFlyout.IsOpen)
+        {
+            return;
+        }
+
+        OpenChannels();
         args.Handled = true;
     }
 
@@ -4202,6 +4659,13 @@ public sealed partial class PlayerPage : Page
 
     private void Retry_Click(object sender, RoutedEventArgs e)
     {
+        if (IsLive(ViewModel.Request))
+        {
+            _liveTriedUrls.Clear();
+            _liveEverPlayed = false;
+            _liveSourceWatchdog?.Stop();
+        }
+
         if (_currentSource is not null)
         {
             PlaySource(_currentSource);
@@ -4212,7 +4676,7 @@ public sealed partial class PlayerPage : Page
         {
             ErrorPanel.Visibility = Visibility.Collapsed;
             _errorVisible = false;
-            ShowLoadingOverlay("Finding sources…");
+            ShowLoadingOverlay(IsLive(request) ? "Tuning channel…" : "Finding sources…");
             _ = LoadSourcesAsync(request);
         }
     }
@@ -4555,6 +5019,8 @@ public sealed partial class PlayerPage : Page
         _skipHideTimer?.Stop();
         _skipHudTimer?.Stop();
         _cachedWatchdog?.Stop();
+        _liveSourceWatchdog?.Stop();
+        _channelHudTimer?.Stop();
         _lyricSyncOpen = false;
         _lyricSyncToastTimer?.Stop();
         ClearPlayingIntent();
