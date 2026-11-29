@@ -18,6 +18,9 @@
             <SolidColorBrush x:Key="BrandPrimaryBrush" Color="#FFC2410C" />
             <SolidColorBrush x:Key="BrandSubtleBrush" Color="#1FEA580C" />
 
+            <!--  Floating notices sit over page content, so their surface is opaque.  -->
+            <SolidColorBrush x:Key="NoticeSurfaceBrush" Color="#FFFFFFFF" />
+
             <!-- Imagery surfaces always carry light text, so these stay light in both themes. -->
             <SolidColorBrush x:Key="HeroTextBrush" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="HeroSecondaryTextBrush" Color="#E8FFFFFF" />
@@ -114,6 +117,9 @@
             <SolidColorBrush x:Key="BrandPrimaryBrush" Color="#FFFB923C" />
             <SolidColorBrush x:Key="BrandSubtleBrush" Color="#33FB923C" />
 
+            <!--  Floating notices sit over page content, so their surface is opaque.  -->
+            <SolidColorBrush x:Key="NoticeSurfaceBrush" Color="#FF202024" />
+
             <SolidColorBrush x:Key="HeroTextBrush" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="HeroSecondaryTextBrush" Color="#E8FFFFFF" />
             <SolidColorBrush x:Key="HeroBadgeBackgroundBrush" Color="#CC000000" />
@@ -203,6 +209,8 @@
             <SolidColorBrush x:Key="PosterPlaceholderForegroundBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="BrandPrimaryBrush" Color="{ThemeResource SystemColorHighlightColor}" />
             <SolidColorBrush x:Key="BrandSubtleBrush" Color="{ThemeResource SystemColorWindowColor}" />
+
+            <SolidColorBrush x:Key="NoticeSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
 
             <SolidColorBrush x:Key="HeroTextBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="HeroSecondaryTextBrush" Color="{ThemeResource SystemColorWindowTextColor}" />

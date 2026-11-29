@@ -116,48 +116,61 @@
         <!--
             The update notice floats above the content instead of taking a row,
             so a download never shifts the page underneath it. It is hidden
-            while the player is open.
+            while the player is open. The card owns an opaque surface because
+            InfoBar's informational background is only 8% white, which let the
+            page underneath read straight through the notice.
         -->
-        <InfoBar
-            x:Name="UpdateBar"
+        <Border
+            x:Name="UpdateCard"
             Grid.Row="1"
             Margin="24"
             MaxWidth="540"
             HorizontalAlignment="Right"
             VerticalAlignment="Bottom"
-            AutomationProperties.AutomationId="UpdateInfoBar"
-            AutomationProperties.Name="Pirsa update"
-            IsClosable="True"
-            IsOpen="{x:Bind Update.IsOpen, Mode=TwoWay}"
-            Message="{x:Bind Update.Message, Mode=OneWay}"
-            Severity="{x:Bind Update.Severity, Mode=OneWay}"
-            Title="{x:Bind Update.Title, Mode=OneWay}">
-            <InfoBar.ActionButton>
-                <Button
-                    AutomationProperties.AutomationId="UpdateActionButton"
-                    AutomationProperties.Name="Download or install the update"
-                    Click="UpdateAction_Click"
-                    Content="{x:Bind Update.ActionText, Mode=OneWay}"
-                    IsEnabled="{x:Bind Update.CanAct, Mode=OneWay}"
-                    Style="{StaticResource AccentButtonStyle}"
-                    Visibility="{x:Bind helpers:XamlHelpers.Visible(Update.IsActionVisible), Mode=OneWay}" />
-            </InfoBar.ActionButton>
-            <InfoBar.Content>
-                <StackPanel
-                    Spacing="6"
-                    Visibility="{x:Bind helpers:XamlHelpers.Visible(Update.IsProgressVisible), Mode=OneWay}">
-                    <ProgressBar
-                        AutomationProperties.Name="Update download progress"
-                        IsIndeterminate="{x:Bind Update.IsProgressIndeterminate, Mode=OneWay}"
-                        Maximum="100"
-                        Value="{x:Bind Update.ProgressValue, Mode=OneWay}" />
-                    <TextBlock
-                        FontSize="12"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                        Text="{x:Bind Update.ProgressText, Mode=OneWay}"
-                        TextWrapping="Wrap" />
-                </StackPanel>
-            </InfoBar.Content>
-        </InfoBar>
+            Background="{ThemeResource NoticeSurfaceBrush}"
+            BorderBrush="{ThemeResource CardStrokeBrush}"
+            BorderThickness="1"
+            CornerRadius="8">
+            <InfoBar
+                x:Name="UpdateBar"
+                AutomationProperties.AutomationId="UpdateInfoBar"
+                AutomationProperties.Name="Pirsa update"
+                BorderThickness="0"
+                CornerRadius="8"
+                IsClosable="True"
+                IsOpen="{x:Bind Update.IsOpen, Mode=TwoWay}"
+                Message="{x:Bind Update.Message, Mode=OneWay}"
+                Severity="{x:Bind Update.Severity, Mode=OneWay}"
+                Title="{x:Bind Update.Title, Mode=OneWay}">
+                <InfoBar.ActionButton>
+                    <Button
+                        AutomationProperties.AutomationId="UpdateActionButton"
+                        AutomationProperties.Name="Download or install the update"
+                        Click="UpdateAction_Click"
+                        Content="{x:Bind Update.ActionText, Mode=OneWay}"
+                        IsEnabled="{x:Bind Update.CanAct, Mode=OneWay}"
+                        Style="{StaticResource AccentButtonStyle}"
+                        Visibility="{x:Bind helpers:XamlHelpers.Visible(Update.IsActionVisible), Mode=OneWay}" />
+                </InfoBar.ActionButton>
+                <InfoBar.Content>
+                    <!--  The template gives this row no padding of its own.  -->
+                    <StackPanel
+                        Margin="0,0,0,16"
+                        Spacing="6"
+                        Visibility="{x:Bind helpers:XamlHelpers.Visible(Update.IsProgressVisible), Mode=OneWay}">
+                        <ProgressBar
+                            AutomationProperties.Name="Update download progress"
+                            IsIndeterminate="{x:Bind Update.IsProgressIndeterminate, Mode=OneWay}"
+                            Maximum="100"
+                            Value="{x:Bind Update.ProgressValue, Mode=OneWay}" />
+                        <TextBlock
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            Text="{x:Bind Update.ProgressText, Mode=OneWay}"
+                            TextWrapping="Wrap" />
+                    </StackPanel>
+                </InfoBar.Content>
+            </InfoBar>
+        </Border>
     </Grid>
 </Window>

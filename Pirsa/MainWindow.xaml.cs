@@ -183,7 +183,7 @@ public sealed partial class MainWindow : Window
         AppTitleBar.IsPaneToggleButtonVisible = pageType != typeof(PlayerPage);
 
         // The notice is useful in the shell, but not over a video.
-        UpdateBar.Visibility = pageType == typeof(PlayerPage)
+        UpdateCard.Visibility = pageType == typeof(PlayerPage)
             ? Visibility.Collapsed
             : Visibility.Visible;
 
