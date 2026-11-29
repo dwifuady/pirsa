@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -428,56 +429,126 @@ public sealed class StreamCacheSession : IAsyncDisposable
     private async Task<UpstreamRequest?> ReadRequestAsync(
         NetworkStream stream, CancellationToken cancellationToken)
     {
-        var header = new StringBuilder();
-        var buffer = new byte[1];
-        while (header.Length < 8192)
+        const int MaxHeaderBytes = 8192;
+        var buffer = ArrayPool<byte>.Shared.Rent(MaxHeaderBytes);
+        try
         {
-            var read = await stream.ReadAsync(buffer, cancellationToken);
-            if (read == 0)
+            var totalRead = 0;
+            var headerEnd = -1;
+            while (totalRead < MaxHeaderBytes)
             {
-                return null;
+                var read = await stream.ReadAsync(
+                    buffer.AsMemory(totalRead, MaxHeaderBytes - totalRead),
+                    cancellationToken);
+                if (read == 0)
+                {
+                    return null;
+                }
+
+                var searchStart = Math.Max(0, totalRead - 3);
+                totalRead += read;
+                var endOffset = buffer.AsSpan(searchStart, totalRead - searchStart).IndexOf("\r\n\r\n"u8);
+                if (endOffset >= 0)
+                {
+                    headerEnd = searchStart + endOffset;
+                    break;
+                }
             }
 
-            header.Append((char)buffer[0]);
-            if (header.Length >= 4 && header.ToString(header.Length - 4, 4) == "\r\n\r\n")
-            {
-                break;
-            }
+            return ParseRequestHeader(buffer.AsSpan(0, headerEnd >= 0 ? headerEnd : totalRead));
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
 
-        var lines = header.ToString().Split("\r\n");
-        if (lines.Length == 0)
+    private UpstreamRequest? ParseRequestHeader(ReadOnlySpan<byte> header)
+    {
+        if (header.IsEmpty)
         {
             return null;
         }
 
-        var isHead = lines[0].StartsWith("HEAD", StringComparison.OrdinalIgnoreCase);
+        var lineEnd = header.IndexOf("\r\n"u8);
+        var firstLine = lineEnd >= 0 ? header[..lineEnd] : header;
+        var isHead = firstLine.Length >= 4 && Ascii.EqualsIgnoreCase(firstLine[..4], "HEAD"u8);
 
         long from = 0;
         long to = _length - 1;
-        var range = lines.FirstOrDefault(line =>
-            line.StartsWith("Range:", StringComparison.OrdinalIgnoreCase));
+        var hasRange = false;
 
-        if (range is not null)
-        {            var spec = range["Range:".Length..].Trim();
-            var equals = spec.IndexOf('=');
+        var remaining = lineEnd >= 0 ? header[(lineEnd + 2)..] : ReadOnlySpan<byte>.Empty;
+        while (!remaining.IsEmpty)
+        {
+            var nextEnd = remaining.IndexOf("\r\n"u8);
+            ReadOnlySpan<byte> line;
+            if (nextEnd >= 0)
+            {
+                line = remaining[..nextEnd];
+                remaining = remaining[(nextEnd + 2)..];
+            }
+            else
+            {
+                line = remaining;
+                remaining = ReadOnlySpan<byte>.Empty;
+            }
+
+            if (line.Length < 6 || !Ascii.EqualsIgnoreCase(line[..6], "Range:"u8))
+            {
+                continue;
+            }
+
+            hasRange = true;
+            var spec = TrimAsciiWhitespace(line[6..]);
+            var equals = spec.IndexOf((byte)'=');
             if (equals >= 0)
             {
                 spec = spec[(equals + 1)..];
             }
 
-            var parts = spec.Split('-');
-            if (long.TryParse(parts[0], out var start))
+            var dash = spec.IndexOf((byte)'-');
+            var startSpan = dash >= 0 ? spec[..dash] : spec;
+            if (long.TryParse(startSpan, CultureInfo.InvariantCulture, out var start))
             {
                 from = start;
-                if (parts.Length > 1 && long.TryParse(parts[1], out var end))
+                if (dash >= 0)
                 {
-                    to = end;
+                    var endSpan = spec[(dash + 1)..];
+                    var nextDash = endSpan.IndexOf((byte)'-');
+                    if (nextDash >= 0)
+                    {
+                        endSpan = endSpan[..nextDash];
+                    }
+
+                    if (long.TryParse(endSpan, CultureInfo.InvariantCulture, out var end))
+                    {
+                        to = end;
+                    }
                 }
             }
+
+            break;
         }
 
-        return new UpstreamRequest(isHead, from, to, range is not null);
+        return new UpstreamRequest(isHead, from, to, hasRange);
+    }
+
+    private static ReadOnlySpan<byte> TrimAsciiWhitespace(ReadOnlySpan<byte> span)
+    {
+        var start = 0;
+        while (start < span.Length && span[start] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+        {
+            start++;
+        }
+
+        var end = span.Length;
+        while (end > start && span[end - 1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+        {
+            end--;
+        }
+
+        return span[start..end];
     }
 
     /// <summary>

@@ -25,7 +25,7 @@ public sealed class SyncEngine
         new(StringComparer.OrdinalIgnoreCase);
 
     private CancellationTokenSource? _debounce;
-    private string? _lastFingerprint;
+    private StateFingerprint? _lastFingerprint;
     private bool _started;
     private bool _applyingRemote;
 
@@ -665,7 +665,7 @@ public sealed class SyncEngine
 
     private void Store_Changed(object? sender, EventArgs e)
     {
-        if (_applyingRemote)
+        if (_applyingRemote || Connections.Count == 0)
         {
             return;
         }
@@ -673,7 +673,7 @@ public sealed class SyncEngine
         // A playback position is written every ten seconds. Only watched
         // state and the watchlist are worth a provider round trip.
         var fingerprint = BuildStateFingerprint();
-        if (string.Equals(fingerprint, _lastFingerprint, StringComparison.Ordinal))
+        if (_lastFingerprint == fingerprint)
         {
             return;
         }
@@ -681,37 +681,85 @@ public sealed class SyncEngine
         ScheduleSync();
     }
 
+    private readonly record struct StateFingerprint(
+        int WatchedCount,
+        ulong WatchedSum,
+        ulong WatchedXor,
+        int WatchlistCount,
+        ulong WatchlistSum,
+        ulong WatchlistXor);
+
     /// <summary>
-    /// A cheap summary of what sync actually carries. Progress updates change
-    /// UpdatedAt constantly but leave this unchanged, so they do not wake a
-    /// provider every ten seconds.
+    /// A cheap, order-independent summary of what sync actually carries.
+    /// Progress updates change UpdatedAt constantly but leave this unchanged,
+    /// so they do not wake a provider every ten seconds.
     /// </summary>
-    private string BuildStateFingerprint()
+    private StateFingerprint BuildStateFingerprint()
     {
-        var builder = new System.Text.StringBuilder();
+        var watchedCount = 0;
+        ulong watchedSum = 0;
+        ulong watchedXor = 0;
 
-        foreach (var entry in _watchProgress.Entries
-                     .Where(entry => entry.IsWatched)
-                     .OrderBy(entry => entry.VideoId, StringComparer.OrdinalIgnoreCase))
+        var progressEntries = _watchProgress.Entries;
+        for (var i = 0; i < progressEntries.Count; i++)
         {
-            builder.Append(entry.VideoId)
-                .Append('@')
-                .Append(entry.WatchedAt?.UtcTicks ?? entry.UpdatedAt.UtcTicks)
-                .Append(';');
+            var entry = progressEntries[i];
+            if (!entry.IsWatched)
+            {
+                continue;
+            }
+
+            var ticks = entry.WatchedAt?.UtcTicks ?? entry.UpdatedAt.UtcTicks;
+            var hash = HashFingerprintItem(entry.VideoId, ticks);
+            watchedCount++;
+            watchedSum += hash;
+            watchedXor ^= hash * 0x9E3779B97F4A7C15UL;
         }
 
-        builder.Append('|');
+        var watchlistCount = 0;
+        ulong watchlistSum = 0;
+        ulong watchlistXor = 0;
 
-        foreach (var entry in _watchlist.Entries
-                     .OrderBy(entry => entry.MetaId, StringComparer.OrdinalIgnoreCase))
+        var watchlistEntries = _watchlist.Entries;
+        for (var i = 0; i < watchlistEntries.Count; i++)
         {
-            builder.Append(entry.MetaId)
-                .Append('@')
-                .Append(entry.AddedAt.UtcTicks)
-                .Append(';');
+            var entry = watchlistEntries[i];
+            var hash = HashFingerprintItem(entry.MetaId, entry.AddedAt.UtcTicks);
+            watchlistCount++;
+            watchlistSum += hash;
+            watchlistXor ^= hash * 0x9E3779B97F4A7C15UL;
         }
 
-        return builder.ToString();
+        return new StateFingerprint(
+            watchedCount,
+            watchedSum,
+            watchedXor,
+            watchlistCount,
+            watchlistSum,
+            watchlistXor);
+    }
+
+    private static ulong HashFingerprintItem(string? id, long ticks)
+    {
+        // FNV-1a 64-bit over id + ticks, followed by SplitMix64 avalanche.
+        var h = 14695981039346656037UL;
+        if (id is not null)
+        {
+            foreach (var ch in id)
+            {
+                h ^= ch;
+                h *= 1099511628211UL;
+            }
+        }
+
+        h ^= (ulong)ticks;
+        h *= 1099511628211UL;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9UL;
+        h ^= h >> 27;
+        h *= 0x94D049BB133111EBUL;
+        h ^= h >> 31;
+        return h;
     }
 
     private void WatchProgress_Unwatched(object? sender, WatchProgressEntry entry)

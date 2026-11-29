@@ -103,8 +103,12 @@ public sealed class AppSettings
                 var path = GetSettingsPath();
                 if (File.Exists(path))
                 {
-                    var record = JsonSerializer.Deserialize<SettingsRecord>(
-                        await File.ReadAllTextAsync(path, cancellationToken));
+                    await using var stream = new FileStream(
+                        path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+                    var record = await JsonSerializer.DeserializeAsync(
+                        stream,
+                        StoreJsonContext.Default.SettingsRecord,
+                        cancellationToken);
 
                     if (record is not null)
                     {
@@ -207,9 +211,12 @@ public sealed class AppSettings
                 CheckForUpdates = CheckForUpdates,
             };
 
-            await File.WriteAllTextAsync(
-                path,
-                JsonSerializer.Serialize(record, new JsonSerializerOptions { WriteIndented = true }),
+            await using var stream = new FileStream(
+                path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true);
+            await JsonSerializer.SerializeAsync(
+                stream,
+                record,
+                StoreJsonContext.Default.SettingsRecord,
                 cancellationToken);
         }
         catch
@@ -233,7 +240,7 @@ public sealed class AppSettings
         return _path;
     }
 
-    private sealed class SettingsRecord
+    internal sealed class SettingsRecord
     {
         public bool Autoplay { get; set; }
 

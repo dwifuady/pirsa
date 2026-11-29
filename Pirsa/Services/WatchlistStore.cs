@@ -461,8 +461,10 @@ public sealed class WatchlistStore
         {
             if (File.Exists(path))
             {
-                var json = await File.ReadAllTextAsync(path);
-                var entries = JsonSerializer.Deserialize<List<WatchlistEntry>>(json) ?? [];
+                await using var stream = new FileStream(
+                    path, FileMode.Open, FileAccess.Read, FileShare.Read, 16384, useAsync: true);
+                var entries = await JsonSerializer.DeserializeAsync(
+                    stream, StoreJsonContext.Default.ListWatchlistEntry) ?? [];
 
                 foreach (var entry in entries
                              .Where(entry => !string.IsNullOrWhiteSpace(entry.MetaId))
@@ -492,11 +494,13 @@ public sealed class WatchlistStore
                 Directory.CreateDirectory(directory);
             }
 
-            await File.WriteAllTextAsync(
-                path,
-                JsonSerializer.Serialize(
-                    Entries.ToList(),
-                    new JsonSerializerOptions { WriteIndented = true }),
+            var snapshot = new List<WatchlistEntry>(Entries);
+            await using var stream = new FileStream(
+                path, FileMode.Create, FileAccess.Write, FileShare.None, 16384, useAsync: true);
+            await JsonSerializer.SerializeAsync(
+                stream,
+                snapshot,
+                StoreJsonContext.Default.ListWatchlistEntry,
                 cancellationToken);
         }
         catch

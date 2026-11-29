@@ -15,13 +15,6 @@ namespace Pirsa.Services;
 /// </summary>
 public sealed class LiveTvStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-    };
-
     private readonly object _gate = new();
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private Task? _loadTask;
@@ -224,8 +217,11 @@ public sealed class LiveTvStore
 
         try
         {
-            var json = await File.ReadAllTextAsync(path);
-            var record = JsonSerializer.Deserialize<LiveTvRecord>(json, JsonOptions);
+            await using var stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+            var record = await JsonSerializer.DeserializeAsync(
+                stream,
+                LiveTvJsonContext.Default.LiveTvRecord);
             if (record is null)
             {
                 return;
@@ -300,9 +296,12 @@ public sealed class LiveTvStore
                 LastSourceKey = string.IsNullOrWhiteSpace(LastSourceKey) ? null : LastSourceKey,
             };
 
-            await File.WriteAllTextAsync(
-                path,
-                JsonSerializer.Serialize(record, JsonOptions),
+            await using var stream = new FileStream(
+                path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true);
+            await JsonSerializer.SerializeAsync(
+                stream,
+                record,
+                LiveTvJsonContext.Default.LiveTvRecord,
                 cancellationToken);
         }
         catch
@@ -318,7 +317,7 @@ public sealed class LiveTvStore
     private string GetStoragePath() =>
         _storagePath ??= Path.Combine(LocalPaths.Root, "live-tv.json");
 
-    private sealed class LiveTvRecord
+    internal sealed class LiveTvRecord
     {
         public int Version { get; set; } = 1;
 
