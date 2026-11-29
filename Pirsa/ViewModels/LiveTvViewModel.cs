@@ -1,5 +1,8 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Pirsa.Models;
@@ -70,11 +73,13 @@ public partial class LiveTvViewModel : ObservableObject
         SourcesSummaryText = "";
     }
 
+    private readonly BulkObservableCollection<LiveChannelItem> _channels = [];
+
     public ObservableCollection<LiveTvSourceOption> Sources { get; } = [];
 
     public ObservableCollection<string> Categories { get; } = [];
 
-    public ObservableCollection<LiveChannelItem> Channels { get; } = [];
+    public ObservableCollection<LiveChannelItem> Channels => _channels;
 
     [ObservableProperty]
     public partial LiveTvSourceOption? SelectedSource { get; set; }
@@ -874,35 +879,38 @@ public partial class LiveTvViewModel : ObservableObject
     {
         var showSource = SelectedSource?.Kind == LiveTvSourceKind.All;
         var query = FilterText.Trim();
+        var hasQuery = query.Length > 0;
         var filterCategory = !_usesRemoteCategoryFilter && !IsAllCategorySelected
             ? SelectedCategory
             : null;
+        var hasCategory = !string.IsNullOrWhiteSpace(filterCategory);
 
-        IEnumerable<LiveChannelItem> filtered = _sourceChannels;
-
-        if (!string.IsNullOrWhiteSpace(filterCategory))
-        {
-            filtered = filtered.Where(item =>
-                item.Group.Equals(filterCategory, StringComparison.OrdinalIgnoreCase));
-        }
-
-        if (query.Length > 0)
-        {
-            filtered = filtered.Where(item =>
-                item.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                item.Group.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                item.SourceName.Contains(query, StringComparison.OrdinalIgnoreCase));
-        }
-
-        Channels.Clear();
+        var sourceSpan = CollectionsMarshal.AsSpan(_sourceChannels);
+        var next = new List<LiveChannelItem>(hasCategory || hasQuery ? Math.Min(sourceSpan.Length, 256) : sourceSpan.Length);
         var number = 0;
-        foreach (var item in filtered)
+
+        foreach (var item in sourceSpan)
         {
+            if (hasCategory && !item.Group.Equals(filterCategory, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (hasQuery &&
+                !item.Name.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.Group.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !item.SourceName.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             number++;
-            Channels.Add(item.WithPresentation(number, showSource));
+            next.Add(item.WithPresentation(number, showSource));
         }
 
-        ChannelCountText = Channels.Count switch
+        _channels.ReplaceAll(next);
+
+        ChannelCountText = _channels.Count switch
         {
             0 => "",
             1 => "1 channel",
@@ -954,5 +962,30 @@ public partial class LiveTvViewModel : ObservableObject
         return trimmed.Length > MaxTabTitleLength
             ? string.Concat(trimmed.AsSpan(0, MaxTabTitleLength - 1), "…")
             : trimmed;
+    }
+
+    private sealed class BulkObservableCollection<T> : ObservableCollection<T>
+    {
+        private static readonly PropertyChangedEventArgs CountChangedArgs = new(nameof(Count));
+        private static readonly PropertyChangedEventArgs IndexerChangedArgs = new("Item[]");
+        private static readonly NotifyCollectionChangedEventArgs ResetChangedArgs =
+            new(NotifyCollectionChangedAction.Reset);
+
+        public void ReplaceAll(List<T> items)
+        {
+            CheckReentrancy();
+
+            var backing = (List<T>)Items;
+            backing.Clear();
+            if (items.Count > 0)
+            {
+                backing.EnsureCapacity(items.Count);
+                backing.AddRange(items);
+            }
+
+            OnPropertyChanged(CountChangedArgs);
+            OnPropertyChanged(IndexerChangedArgs);
+            OnCollectionChanged(ResetChangedArgs);
+        }
     }
 }

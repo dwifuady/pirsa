@@ -159,8 +159,10 @@ public sealed class SubtitleChoiceStore
         {
             if (File.Exists(path))
             {
-                var json = await File.ReadAllTextAsync(path);
-                var entries = JsonSerializer.Deserialize<List<SubtitleChoiceEntry>>(json) ?? [];
+                await using var stream = new FileStream(
+                    path, FileMode.Open, FileAccess.Read, FileShare.Read, 8192, useAsync: true);
+                var entries = await JsonSerializer.DeserializeAsync(
+                    stream, StoreJsonContext.Default.ListSubtitleChoiceEntry) ?? [];
 
                 lock (_lock)
                 {
@@ -207,11 +209,12 @@ public sealed class SubtitleChoiceStore
                 Directory.CreateDirectory(directory);
             }
 
-            await File.WriteAllTextAsync(
-                path,
-                JsonSerializer.Serialize(
-                    snapshot,
-                    new JsonSerializerOptions { WriteIndented = true }),
+            await using var stream = new FileStream(
+                path, FileMode.Create, FileAccess.Write, FileShare.None, 8192, useAsync: true);
+            await JsonSerializer.SerializeAsync(
+                stream,
+                snapshot,
+                StoreJsonContext.Default.ListSubtitleChoiceEntry,
                 cancellationToken);
         }
         catch

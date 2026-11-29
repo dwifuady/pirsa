@@ -1433,11 +1433,13 @@ public sealed class PlayerEpisode : ObservableObject
 /// <summary>
 /// A source the user can play, with normalized quality/provider metadata.
 /// </summary>
-public sealed class PlaybackSource : ObservableObject
+public sealed partial class PlaybackSource : ObservableObject
 {
-    private static readonly Regex HeightPattern = new(
-        @"(?<!\d)(?<height>\d{3,4})p\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    [GeneratedRegex(@"\b(4k|uhd|2160p)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UhdPattern();
+
+    [GeneratedRegex(@"(?<![0-9])[0-9]{3,4}p\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HeightPattern();
 
     public required string Url { get; init; }
 
@@ -1498,19 +1500,19 @@ public sealed class PlaybackSource : ObservableObject
 
     public static PlaybackSource? From(string addonName, string? addonUrl, StreamItem stream)
     {
-        if (!stream.HasDirectUrl || stream.Url is null ||
-            !Uri.TryCreate(stream.Url, UriKind.Absolute, out var uri))
+        var url = stream.Url;
+        if (!TryGetHttpUrlExtension(url, out var extension))
         {
             return null;
         }
 
-        var haystack = $"{stream.Name} {stream.Description} {stream.BehaviorHints?.Filename}";
-        var height = ParseHeight(haystack);
+        var filename = stream.BehaviorHints?.Filename;
+        var height = ParseHeight(stream.Name, stream.Description, filename);
 
         // Some addons omit resolution text but include it in the URL path.
         if (height == 0)
         {
-            height = ParseHeight(stream.Url ?? "");
+            height = ParseHeight(url!);
         }
 
         var quality = height switch
@@ -1520,9 +1522,8 @@ public sealed class PlaybackSource : ObservableObject
             _ => "Unknown",
         };
 
-        var extension = Path.GetExtension(uri.AbsolutePath).TrimStart('.').ToUpperInvariant();
-        var isHls = extension.Equals("M3U8", StringComparison.OrdinalIgnoreCase) ||
-                    extension.Equals("M3U", StringComparison.OrdinalIgnoreCase);
+        var isHls = extension.Equals(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+                    extension.Equals(".m3u", StringComparison.OrdinalIgnoreCase);
 
         var score = height switch
         {
@@ -1536,24 +1537,29 @@ public sealed class PlaybackSource : ObservableObject
 
         if (isHls) score += 40;
 
-        var lines = (stream.Description ?? "")
-            .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(line => line.Trim().TrimStart('»').Trim())
-            .Where(line => line.Length > 0)
-            .ToList();
+        ParseDescription(stream.Description, addonName, out var provider, out var details);
 
-        var provider = lines
-            .Skip(1)
-            .Select(line => line.Split('|').Last().Trim())
-            .FirstOrDefault(line => line.Length > 0)
-            ?? addonName;
-
-        if (provider.Length > 70)
+        string formatLabel;
+        if (isHls)
         {
-            provider = provider[..67] + "…";
+            formatLabel = "HLS";
         }
-
-        var details = string.Join(" · ", lines.Skip(2).Take(2));
+        else if (extension.Equals(".mpd", StringComparison.OrdinalIgnoreCase))
+        {
+            formatLabel = "DASH";
+        }
+        else if (extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            formatLabel = "MP4";
+        }
+        else if (extension.Equals(".mkv", StringComparison.OrdinalIgnoreCase))
+        {
+            formatLabel = "MKV";
+        }
+        else
+        {
+            formatLabel = "Stream";
+        }
 
         return new PlaybackSource
         {
@@ -1564,14 +1570,7 @@ public sealed class PlaybackSource : ObservableObject
             ProviderLine = provider,
             DetailsLine = details,
             SizeLabel = FormatSize(stream.BehaviorHints?.VideoSize),
-            FormatLabel = extension switch
-            {
-                "M3U8" or "M3U" => "HLS",
-                "MPD" => "DASH",
-                "MP4" => "MP4",
-                "MKV" => "MKV",
-                _ => "Stream",
-            },
+            FormatLabel = formatLabel,
             Size = stream.BehaviorHints?.VideoSize,
             IsHls = isHls,
             Score = score,
@@ -1579,17 +1578,181 @@ public sealed class PlaybackSource : ObservableObject
         };
     }
 
-    private static int ParseHeight(string text)
+    private static void ParseDescription(
+        string? description,
+        string addonName,
+        out string provider,
+        out string details)
     {
-        if (Regex.IsMatch(text, @"\b(4k|uhd|2160p)\b", RegexOptions.IgnoreCase))
+        if (string.IsNullOrEmpty(description))
+        {
+            provider = addonName.Length > 70 ? string.Concat(addonName.AsSpan(0, 67), "…") : addonName;
+            details = "";
+            return;
+        }
+
+        var span = description.AsSpan();
+        var lineCount = 0;
+        ReadOnlySpan<char> providerSpan = default;
+        ReadOnlySpan<char> detail1 = default;
+        ReadOnlySpan<char> detail2 = default;
+
+        foreach (var range in span.Split('\n'))
+        {
+            var line = span[range].Trim().TrimStart('»').Trim();
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (lineCount >= 1 && providerSpan.Length == 0)
+            {
+                var lastPipe = line.LastIndexOf('|');
+                var candidate = (lastPipe >= 0 ? line.Slice(lastPipe + 1) : line).Trim();
+                if (candidate.Length > 0)
+                {
+                    providerSpan = candidate;
+                }
+            }
+
+            if (lineCount == 2)
+            {
+                detail1 = line;
+            }
+            else if (lineCount == 3)
+            {
+                detail2 = line;
+            }
+
+            lineCount++;
+            if (lineCount >= 4 && providerSpan.Length > 0)
+            {
+                break;
+            }
+        }
+
+        if (providerSpan.Length == 0)
+        {
+            providerSpan = addonName.AsSpan();
+        }
+
+        provider = providerSpan.Length > 70
+            ? string.Concat(providerSpan.Slice(0, 67), "…")
+            : providerSpan.ToString();
+
+        details = detail1.Length == 0
+            ? ""
+            : detail2.Length == 0
+                ? detail1.ToString()
+                : string.Concat(detail1, " · ", detail2);
+    }
+
+    private static int ParseHeight(string? first, string? second, string? third)
+    {
+        if ((!string.IsNullOrEmpty(first) && UhdPattern().IsMatch(first)) ||
+            (!string.IsNullOrEmpty(second) && UhdPattern().IsMatch(second)) ||
+            (!string.IsNullOrEmpty(third) && UhdPattern().IsMatch(third)))
         {
             return 2160;
         }
 
-        var match = HeightPattern.Match(text);
-        return match.Success && int.TryParse(match.Groups["height"].Value, out var height)
-            ? height
-            : 0;
+        if (TryMatchHeight(first, out var height) ||
+            TryMatchHeight(second, out height) ||
+            TryMatchHeight(third, out height))
+        {
+            return height;
+        }
+
+        return 0;
+    }
+
+    private static int ParseHeight(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        if (UhdPattern().IsMatch(text))
+        {
+            return 2160;
+        }
+
+        return TryMatchHeight(text, out var height) ? height : 0;
+    }
+
+    private static bool TryGetHttpUrlExtension(string? url, out ReadOnlySpan<char> extension)
+    {
+        extension = default;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return false;
+        }
+
+        var span = url.AsSpan();
+        int authorityStart;
+        if (span.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            authorityStart = 8;
+        }
+        else if (span.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        {
+            authorityStart = 7;
+        }
+        else
+        {
+            return false;
+        }
+
+        // Fast path for clean HTTP(S) URLs without whitespace or control chars.
+        var afterScheme = span.Slice(authorityStart);
+        if (afterScheme.Length > 0 && afterScheme.IndexOfAnyInRange('\0', ' ') < 0)
+        {
+            var slash = afterScheme.IndexOf('/');
+            if (slash > 0)
+            {
+                var path = afterScheme.Slice(slash);
+                var queryOrFrag = path.IndexOfAny('?', '#');
+                if (queryOrFrag >= 0)
+                {
+                    path = path.Slice(0, queryOrFrag);
+                }
+
+                extension = Path.GetExtension(path);
+                return true;
+            }
+        }
+
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            return false;
+        }
+
+        extension = Path.GetExtension(uri.AbsolutePath.AsSpan());
+        return true;
+    }
+
+    private static bool TryMatchHeight(string? text, out int height)
+    {
+        height = 0;
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        var span = text.AsSpan();
+        foreach (var match in HeightPattern().EnumerateMatches(span))
+        {
+            // Match ends with 'p' / 'P'; digits precede it.
+            return int.TryParse(
+                span.Slice(match.Index, match.Length - 1),
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out height);
+        }
+
+        return false;
     }
 
     public override string ToString() => Title;

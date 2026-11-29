@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -306,10 +307,53 @@ public sealed class WatchProgressStore
 
     private readonly object _loadLock = new();
     private readonly SemaphoreSlim _saveGate = new(1, 1);
+    private readonly Dictionary<string, WatchProgressEntry> _byVideoId =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<WatchProgressEntry>> _byMetaId =
+        new(StringComparer.OrdinalIgnoreCase);
+    private bool _indexesDirty = true;
     private Task? _loadTask;
     private string? _storagePath;
 
+    public WatchProgressStore()
+    {
+        Entries.CollectionChanged += (_, _) => _indexesDirty = true;
+    }
+
     public ObservableCollection<WatchProgressEntry> Entries { get; } = [];
+
+    private void EnsureIndexes()
+    {
+        if (!_indexesDirty)
+        {
+            return;
+        }
+
+        _byVideoId.Clear();
+        _byMetaId.Clear();
+
+        for (var i = 0; i < Entries.Count; i++)
+        {
+            var entry = Entries[i];
+            if (!string.IsNullOrWhiteSpace(entry.VideoId))
+            {
+                _byVideoId.TryAdd(entry.VideoId, entry);
+            }
+
+            if (!string.IsNullOrWhiteSpace(entry.MetaId))
+            {
+                if (!_byMetaId.TryGetValue(entry.MetaId, out var list))
+                {
+                    list = new List<WatchProgressEntry>(1);
+                    _byMetaId[entry.MetaId] = list;
+                }
+
+                list.Add(entry);
+            }
+        }
+
+        _indexesDirty = false;
+    }
 
     /// <summary>Raised after the list changed and was persisted.</summary>
     public event EventHandler? Changed;
@@ -347,8 +391,8 @@ public sealed class WatchProgressStore
             return null;
         }
 
-        return Entries.FirstOrDefault(entry =>
-            entry.VideoId.Equals(videoId, StringComparison.OrdinalIgnoreCase));
+        EnsureIndexes();
+        return _byVideoId.TryGetValue(videoId, out var entry) ? entry : null;
     }
 
     /// <summary>
@@ -357,12 +401,30 @@ public sealed class WatchProgressStore
     /// </summary>
     public WatchProgressEntry? FindResume(string? metaId)
     {
-        var latest = Entries
-            .Where(entry =>
-                entry.MetaId.Equals(metaId ?? "", StringComparison.OrdinalIgnoreCase) &&
-                !entry.NextUp)
-            .OrderByDescending(entry => entry.UpdatedAt)
-            .FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(metaId))
+        {
+            return null;
+        }
+
+        EnsureIndexes();
+        if (!_byMetaId.TryGetValue(metaId, out var entries))
+        {
+            return null;
+        }
+
+        WatchProgressEntry? latest = null;
+        foreach (var entry in CollectionsMarshal.AsSpan(entries))
+        {
+            if (entry.NextUp)
+            {
+                continue;
+            }
+
+            if (latest is null || entry.UpdatedAt > latest.UpdatedAt)
+            {
+                latest = entry;
+            }
+        }
 
         return latest is { Completed: false } && latest.PositionMs > 0 ? latest : null;
     }
@@ -371,30 +433,84 @@ public sealed class WatchProgressStore
     /// One card per title, newest first: the latest episode for a series and
     /// the movie itself. Finished titles are left out.
     /// </summary>
-    public IReadOnlyList<WatchProgressEntry> GetContinueWatching(int limit = 20) =>
-        Entries
-            .GroupBy(entry => entry.MetaId, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group
-                .Where(entry => entry.NextUp || (!entry.Completed && entry.ProgressFraction > 0.01))
-                .OrderBy(entry => entry.NextUp ? 1 : 0)
-                .ThenByDescending(entry => entry.UpdatedAt)
-                .FirstOrDefault())
-            .OfType<WatchProgressEntry>()
-            .OrderByDescending(entry => entry.UpdatedAt)
-            .Take(limit)
-            .ToList();
+    public IReadOnlyList<WatchProgressEntry> GetContinueWatching(int limit = 20)
+    {
+        if (limit <= 0 || Entries.Count == 0)
+        {
+            return [];
+        }
+
+        EnsureIndexes();
+        var candidates = new List<WatchProgressEntry>(Math.Min(limit * 2, _byMetaId.Count));
+
+        foreach (var group in _byMetaId.Values)
+        {
+            WatchProgressEntry? best = null;
+            foreach (var entry in CollectionsMarshal.AsSpan(group))
+            {
+                if (!entry.NextUp && (entry.Completed || entry.ProgressFraction <= 0.01))
+                {
+                    continue;
+                }
+
+                if (best is null ||
+                    (!entry.NextUp && best.NextUp) ||
+                    (entry.NextUp == best.NextUp && entry.UpdatedAt > best.UpdatedAt))
+                {
+                    best = entry;
+                }
+            }
+
+            if (best is not null)
+            {
+                candidates.Add(best);
+            }
+        }
+
+        if (candidates.Count > 1)
+        {
+            candidates.Sort(static (left, right) => right.UpdatedAt.CompareTo(left.UpdatedAt));
+        }
+
+        if (candidates.Count > limit)
+        {
+            candidates.RemoveRange(limit, candidates.Count - limit);
+        }
+
+        return candidates;
+    }
 
     /// <summary>Saved rows for one title keyed by season and episode.</summary>
-    public IReadOnlyDictionary<string, WatchProgressEntry> GetEpisodeEntries(string? metaId) =>
-        Entries
-            .Where(entry =>
-                entry.MetaId.Equals(metaId ?? "", StringComparison.OrdinalIgnoreCase) &&
-                !entry.NextUp)
-            .GroupBy(entry => EpisodeKey(entry.Season, entry.Episode))
-            .ToDictionary(
-                group => group.Key,
-                group => group.OrderByDescending(entry => entry.UpdatedAt).First(),
-                StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, WatchProgressEntry> GetEpisodeEntries(string? metaId)
+    {
+        var result = new Dictionary<string, WatchProgressEntry>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(metaId))
+        {
+            return result;
+        }
+
+        EnsureIndexes();
+        if (!_byMetaId.TryGetValue(metaId, out var entries))
+        {
+            return result;
+        }
+
+        foreach (var entry in CollectionsMarshal.AsSpan(entries))
+        {
+            if (entry.NextUp)
+            {
+                continue;
+            }
+
+            var key = EpisodeKey(entry.Season, entry.Episode);
+            if (!result.TryGetValue(key, out var existing) || entry.UpdatedAt > existing.UpdatedAt)
+            {
+                result[key] = entry;
+            }
+        }
+
+        return result;
+    }
 
     public static string EpisodeKey(int season, int episode) => $"{season}:{episode}";
 
@@ -412,22 +528,39 @@ public sealed class WatchProgressStore
             return default;
         }
 
-        var entries = Entries
-            .Where(entry => entry.MetaId.Equals(metaId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        if (entries.Count == 0)
+        EnsureIndexes();
+        if (!_byMetaId.TryGetValue(metaId, out var entries) || entries.Count == 0)
         {
             return default;
         }
 
-        var isSeries = IsSeriesType(type) || entries.Any(entry => entry.IsSeries);
+        var span = CollectionsMarshal.AsSpan(entries);
+        var isSeries = IsSeriesType(type);
         if (!isSeries)
         {
-            var movie = entries.FirstOrDefault(entry =>
-                    entry.VideoId.Equals(metaId, StringComparison.OrdinalIgnoreCase))
-                ?? entries[0];
+            foreach (var entry in span)
+            {
+                if (entry.IsSeries)
+                {
+                    isSeries = true;
+                    break;
+                }
+            }
+        }
 
+        if (!isSeries)
+        {
+            WatchProgressEntry? movie = null;
+            foreach (var entry in span)
+            {
+                if (entry.VideoId.Equals(metaId, StringComparison.OrdinalIgnoreCase))
+                {
+                    movie = entry;
+                    break;
+                }
+            }
+
+            movie ??= span[0];
             return movie.IsWatched
                 ? new TitleWatchSummary(TitleWatchState.Watched, 1, 1)
                 : movie.PositionMs > 0
@@ -435,10 +568,29 @@ public sealed class WatchProgressStore
                     : default;
         }
 
-        var watchedCount = entries.Count(entry => entry.IsWatched && entry.IsSeries);
-        var knownCount = entries.Max(entry => entry.EpisodeCount);
-        var inProgress = entries.Any(entry =>
-            !entry.IsWatched && entry.PositionMs > 0);
+        var watchedCount = 0;
+        var knownCount = 0;
+        var inProgress = false;
+
+        foreach (var entry in span)
+        {
+            if (entry.EpisodeCount > knownCount)
+            {
+                knownCount = entry.EpisodeCount;
+            }
+
+            if (entry.IsWatched)
+            {
+                if (entry.IsSeries)
+                {
+                    watchedCount++;
+                }
+            }
+            else if (entry.PositionMs > 0)
+            {
+                inProgress = true;
+            }
+        }
 
         if (knownCount > 0 && watchedCount >= knownCount)
         {
@@ -1239,29 +1391,54 @@ public sealed class WatchProgressStore
 
     private void Trim()
     {
+        if (Entries.Count <= MaxEntries)
+        {
+            return;
+        }
+
+        var unwatchedCount = 0;
+        var watchedCount = 0;
+        for (var i = 0; i < Entries.Count; i++)
+        {
+            if (Entries[i].IsWatched)
+            {
+                watchedCount++;
+            }
+            else
+            {
+                unwatchedCount++;
+            }
+        }
+
         // Resume rows stay small and disposable. Watched marks are history and
         // get a much larger budget, because trimming them would lose data that
         // a later external sync may need.
-        var unwatched = Entries
-            .Where(entry => !entry.IsWatched)
-            .OrderBy(entry => entry.UpdatedAt)
-            .ToList();
-
-        while (unwatched.Count > MaxEntries)
+        if (unwatchedCount > MaxEntries)
         {
-            Entries.Remove(unwatched[0]);
-            unwatched.RemoveAt(0);
+            var unwatched = Entries
+                .Where(entry => !entry.IsWatched)
+                .OrderBy(entry => entry.UpdatedAt)
+                .Take(unwatchedCount - MaxEntries)
+                .ToList();
+
+            foreach (var stale in unwatched)
+            {
+                Entries.Remove(stale);
+            }
         }
 
-        var watched = Entries
-            .Where(entry => entry.IsWatched)
-            .OrderBy(entry => entry.UpdatedAt)
-            .ToList();
-
-        while (watched.Count > MaxWatchedEntries)
+        if (watchedCount > MaxWatchedEntries)
         {
-            Entries.Remove(watched[0]);
-            watched.RemoveAt(0);
+            var watched = Entries
+                .Where(entry => entry.IsWatched)
+                .OrderBy(entry => entry.UpdatedAt)
+                .Take(watchedCount - MaxWatchedEntries)
+                .ToList();
+
+            foreach (var stale in watched)
+            {
+                Entries.Remove(stale);
+            }
         }
     }
 
@@ -1408,8 +1585,10 @@ public sealed class WatchProgressStore
         {
             if (File.Exists(path))
             {
-                var json = await File.ReadAllTextAsync(path);
-                var entries = JsonSerializer.Deserialize<List<WatchProgressEntry>>(json) ?? [];
+                await using var stream = new FileStream(
+                    path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+                var entries = await JsonSerializer.DeserializeAsync(
+                    stream, StoreJsonContext.Default.ListWatchProgressEntry) ?? [];
 
                 foreach (var entry in entries
                              .Where(entry => !string.IsNullOrWhiteSpace(entry.VideoId))
@@ -1451,11 +1630,13 @@ public sealed class WatchProgressStore
                 Directory.CreateDirectory(directory);
             }
 
-            await File.WriteAllTextAsync(
-                path,
-                JsonSerializer.Serialize(
-                    Entries.ToList(),
-                    new JsonSerializerOptions { WriteIndented = true }),
+            var snapshot = new List<WatchProgressEntry>(Entries);
+            await using var stream = new FileStream(
+                path, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+            await JsonSerializer.SerializeAsync(
+                stream,
+                snapshot,
+                StoreJsonContext.Default.ListWatchProgressEntry,
                 cancellationToken);
         }
         catch

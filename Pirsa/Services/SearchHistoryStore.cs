@@ -145,8 +145,10 @@ public sealed class SearchHistoryStore
         {
             if (File.Exists(path))
             {
-                var json = await File.ReadAllTextAsync(path);
-                var entries = JsonSerializer.Deserialize<List<SearchHistoryEntry>>(json) ?? [];
+                await using var stream = new FileStream(
+                    path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+                var entries = await JsonSerializer.DeserializeAsync(
+                    stream, StoreJsonContext.Default.ListSearchHistoryEntry) ?? [];
 
                 foreach (var entry in entries
                              .Where(entry => !string.IsNullOrWhiteSpace(entry.Query))
@@ -176,11 +178,13 @@ public sealed class SearchHistoryStore
                 Directory.CreateDirectory(directory);
             }
 
-            await File.WriteAllTextAsync(
-                path,
-                JsonSerializer.Serialize(
-                    Entries.ToList(),
-                    new JsonSerializerOptions { WriteIndented = true }),
+            var snapshot = new List<SearchHistoryEntry>(Entries);
+            await using var stream = new FileStream(
+                path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true);
+            await JsonSerializer.SerializeAsync(
+                stream,
+                snapshot,
+                StoreJsonContext.Default.ListSearchHistoryEntry,
                 cancellationToken);
         }
         catch
